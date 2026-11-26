@@ -284,10 +284,58 @@ async function redis(...args) {
 // Solução: uma chave canônica que SEMPRE remove o nono dígito.
 // Usada só internamente (Redis e busca na planilha). Para ENVIAR, usamos
 // o wa_id exato que a Meta mandou, ou o número completo da planilha.
+// ⚠️ NUMERO BRASILEIRO OU DE FORA ⚠️
+// Caso Andrey, UNITRADE, 23/11/2026. O wa_id chegou como 5491128430159, que e
+// um celular de Buenos Aires. As tres funcoes de telefone assumiam Brasil,
+// viram que o numero nao comecava com 55 e colaram 55 na frente, criando
+// 555491128430159, que nao existe em lugar nenhum. A planilha ficou sem
+// telefone, o CRM recusou o campo e ninguem conseguiu ligar para o lead.
+// Depois do In-cosmetics e da FCE isso tende a se repetir, porque lead de fora
+// fala com o agente pelo mesmo numero.
+//
+// Esta funcao e o unico lugar que decide se um numero e brasileiro, e ela e
+// deliberadamente conservadora: so devolve true para formatos que SO podem ser
+// do Brasil, de modo que todo numero brasileiro continue sendo tratado
+// exatamente como era antes desta correcao.
+//   55 + DDD + 8 ou 9 digitos ....... 12 ou 13 digitos comecando com 55
+//   DDD + 9 + 8 digitos (celular) ... 11 digitos com o terceiro igual a 9
+//   DDD + 8 digitos (fixo) .......... 10 digitos
+// O terceiro digito do celular brasileiro sem DDI e sempre 9. Por isso 11
+// digitos que nao casem com esse formato sao de fora: um numero dos EUA tem
+// 11 com o codigo do pais (1 + area + assinante) e quase nunca tem 9 ali,
+// porque o segundo digito do area code americano 9 foi reservado.
+// Sem o codigo do pais na frente, so o DDD distingue um numero brasileiro de
+// um estrangeiro. Celular do Chile, por exemplo, e +56 9 XXXX XXXX: onze
+// digitos com o terceiro igual a 9, identico ao formato de celular brasileiro
+// sem DDI. O que separa os dois e que 56 nao e DDD do Brasil.
+const DDDS_BRASIL = new Set([
+  11,12,13,14,15,16,17,18,19,
+  21,22,24,27,28,
+  31,32,33,34,35,37,38,
+  41,42,43,44,45,46,47,48,49,
+  51,53,54,55,
+  61,62,63,64,65,66,67,68,69,
+  71,73,74,75,77,79,
+  81,82,83,84,85,86,87,88,89,
+  91,92,93,94,95,96,97,98,99
+].map(String));
+function ehNumeroBrasileiro(digitos) {
+  const n = String(digitos || '');
+  // Com o 55 na frente nao ha duvida: 55 e codigo de pais exclusivo do Brasil.
+  if (n.startsWith('55') && (n.length === 12 || n.length === 13)) return true;
+  // Sem DDI, o DDD precisa existir de verdade.
+  if (n.length === 11 && n[2] === '9' && DDDS_BRASIL.has(n.slice(0, 2))) return true;
+  if (n.length === 10 && DDDS_BRASIL.has(n.slice(0, 2))) return true;
+  return false;
+}
 function chaveNumero(numero) {
   if (!numero) return null;
   let n = String(numero).replace(/\D/g, '');
+  if (!n) return null;
   if (n.startsWith('0')) n = n.substring(1);
+  // De fora: a chave e o proprio numero. Nao cola 55 e nao mexe no nono digito,
+  // que e regra brasileira e nao vale para outros paises.
+  if (!ehNumeroBrasileiro(n)) return n;
   if (!n.startsWith('55')) n = '55' + n;
   const resto = n.slice(2);
   const ddd = resto.slice(0, 2);
@@ -1247,7 +1295,11 @@ function corrigirClassificacaoSeInconsistente(lead) {
 function limparTelefone(tel) {
   if (!tel) return null;
   let limpo = tel.replace(/\D/g, '');
+  if (!limpo) return null;
   if (limpo.startsWith('0')) limpo = limpo.substring(1);
+  if (!ehNumeroBrasileiro(limpo)) {
+    return (limpo.length >= 10 && limpo.length <= 15) ? limpo : null;
+  }
   if (!limpo.startsWith('55')) limpo = '55' + limpo;
   if (limpo.length < 12 || limpo.length > 13) return null;
   return limpo;
@@ -1265,6 +1317,12 @@ function numeroDiscavel(bruto) {
   let n = String(bruto).replace(/\D/g, '');
   if (!n) return null;
   if (n.startsWith('0')) n = n.substring(1);
+  // De fora: devolve em formato internacional, sem inventar DDD nem nono
+  // digito. Melhor um +54 9 11 ... do que um numero brasileiro que nao existe.
+  if (!ehNumeroBrasileiro(n)) {
+    if (n.length < 10 || n.length > 15) return null;
+    return { e164: n, formatado: '+' + n, wa: `https://wa.me/${n}` };
+  }
   if (!n.startsWith('55')) n = '55' + n;
   const ddd = n.slice(2, 4);
   let assinante = n.slice(4);
@@ -2581,9 +2639,9 @@ function crmTelefoneE164(valor) {
   // O "+" e decisivo e vem primeiro: "+1 415 555 2671" tem 11 digitos e cairia
   // na regra brasileira, virando um numero de Campinas que nao existe.
   if (bruto.startsWith('+')) return (d.length >= 11 && d.length <= 15) ? '+' + d : '';
-  if (d.length === 10 || d.length === 11) return '+55' + d;        // BR sem DDI
-  if (d.startsWith('55') && (d.length === 12 || d.length === 13)) return '+' + d;
-  return '';
+  if (ehNumeroBrasileiro(d)) return d.startsWith('55') ? '+' + d : '+55' + d;
+  // De fora, sem o + na frente: vale se tiver tamanho de numero internacional.
+  return (d.length >= 11 && d.length <= 15) ? '+' + d : '';
 }
 
 // ⚠️ O CANAL VEM DE ctx.canal, NAO DE ctx.origem ⚠️

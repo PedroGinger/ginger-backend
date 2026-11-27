@@ -1049,7 +1049,14 @@ Antes de escrever %%%LEAD_DATA%%%, verifique:
 5. Se marquei "BOM", os quatro campos criterio_ estão todos "OK"? Se criterio_cnpj, criterio_projeto ou criterio_segmento está "FALHOU", ou criterio_volume está "ABAIXO", corrija a classificacao para POTENCIAL_FUTURO.
 6. Os campos de dados contêm DADOS, e não frases? "telefone" tem que conter algarismos de um telefone, nunca "pelo whatsapp do contato", "o mesmo do WhatsApp", "esse aqui" ou "a combinar". Vale igual para email, cnpj e empresa. Quando a pessoa disser "pode ser esse mesmo" sobre o WhatsApp da conversa, deixe o campo telefone EM BRANCO: o sistema preenche sozinho com o número real do canal, e ele acerta sempre. Escrever a frase no lugar do número apaga o contato do cartão que chega ao comercial.
 7. Se criterio_volume é "NAO_ESTIMOU", o campo volume_insistido está preenchido com "sim" ou "nao"?
-Se qualquer uma dessas validações falhar, continue a conversa e colete a informação faltante. NUNCA gere o bloco incompleto.`;
+Se qualquer uma dessas validações falhar, você NÃO promete a especialista e NÃO encerra: continue a conversa e colete a informação faltante.
+
+⚠️ EXCEÇÃO QUE VALE MAIS QUE TODAS AS VALIDAÇÕES ACIMA ⚠️
+Se você JÁ prometeu que a especialista ou alguém da Ginger entraria em contato, em qualquer mensagem anterior desta conversa, então o bloco TEM que sair, mesmo faltando empresa, faltando nome ou faltando qualquer outro campo. Preencha o que tiver, deixe o resto em branco e escreva no motivo_classificacao exatamente o que ficou faltando.
+Falta de dado impede PROMETER, nunca impede REGISTRAR. Segurar o bloco não desfaz a promessa que você fez: só esconde a pessoa de quem poderia cumpri-la.
+
+⚠️ NOME DE PESSOA NÃO É NOME DE EMPRESA ⚠️
+Quando você pedir a empresa e a pessoa responder com o próprio nome, ou com algo que claramente é nome de pessoa, pergunte de novo, de forma direta: "qual é o nome da empresa, razão social ou nome fantasia?". Um nome de pessoa no campo empresa trava o cadastro inteiro. E se ela disser que não tem empresa, isso é informação de qualificação, não motivo para parar de registrar: gere o bloco mesmo assim.`;
 
 // ══════════════════════════════════════════════════════════════
 // ── CACHE DO PROMPT DE SISTEMA
@@ -2918,6 +2925,64 @@ async function reenviarItemCRM(item) {
   }
 }
 
+// ══════════════════════════════
+// ── REDE DE SEGURANCA: PROMESSA SEM BLOCO
+// ══════════════════════════════
+// 27/11/2026. Um lead do Instagram deu nome, contato e volume (mais de 100 kg)
+// e respondeu com o proprio nome quando o agente pediu a empresa. O agente
+// disse "tenho tudo que preciso, vou acionar nossa especialista" e encerrou.
+// A validacao 4 do prompt proibe gerar o bloco sem empresa, entao a promessa
+// ficou feita e o registro ficou proibido. O lead sumiu inteiro: sem bloco,
+// sem classificacao, sem linha na planilha, sem aviso para ninguem.
+//
+// A regra que vale daqui em diante: falta de dado impede PROMETER, nunca
+// impede REGISTRAR. Se o agente prometeu, alguem na Ginger fica sabendo,
+// mesmo que o cartao chegue pela metade.
+//
+// Esta rede nao depende do modelo acertar. E o que impede o problema de
+// voltar por um caminho novo de codigo.
+async function redeDeSegurancaPromessa(respostaDoAgente, ctx, historico) {
+  try {
+    if (!PADROES_PROMESSA.some(p => p.test(String(respostaDoAgente || '')))) return null;
+    // Varre o que o LEAD escreveu atras de contato. O que o agente escreveu
+    // nao conta: ele repete o dado da pessoa de volta e isso nao e fonte.
+    const doLead = (historico || [])
+      .filter(m => m && m.role === 'user')
+      .map(m => String(m.content || '')).join('\n');
+    const RE_ELETRONICO = new RegExp('[\\w.+-]+' + '@' + '[\\w-]+\\.[\\w.]+');
+    const RE_FONE = /\b(?:\+?55)?\s*\(?\d{2}\)?\s*9?\d{4}[-\s]?\d{4}\b/;
+    const eletronico = (doLead.match(RE_ELETRONICO) || [''])[0];
+    const fone = (doLead.match(RE_FONE) || [''])[0];
+    const parsed = {
+      nome: ctx.nomeFallback || '',
+      cargo: '', empresa: '', cnpj: '',
+      email: eletronico || '', telefone: fone || '',
+      funcionarios: '', segmento: '', fornecedor_atual: '',
+      volume_mensal: '', volume_insistido: '', projeto: '',
+      classificacao: '',
+      motivo_classificacao:
+        'REDE DE SEGURANCA: o agente prometeu a especialista e nao gerou o bloco de dados. ' +
+        'Registro automatico para a promessa nao virar silencio. Confirmar os dados na ligacao.',
+      criterio_cnpj: '', criterio_projeto: '', criterio_volume: '', criterio_segmento: '',
+      duvida_tecnica_tema: '', duvida_resolvida: '', linha: 'fragrancia'
+    };
+    const chaveEhTelefone = /^\d{10,15}$/.test(String(ctx.idCanal || '').replace(/\D/g, ''));
+    if (!validarLead(parsed) && !chaveEhTelefone) {
+      console.log('REDE DE SEGURANCA: promessa detectada e nenhum contato localizado:', ctx.idCanal);
+      return null;
+    }
+    const lead = await tratarBlocoLead(parsed, ctx);
+    if (lead) {
+      lead.promessaDeEspecialistaPendente = true;
+      lead.dadosIncompletos = camposFaltantes(parsed);
+      console.log('REDE DE SEGURANCA acionada:', ctx.idCanal, '| faltando:', lead.dadosIncompletos.join(', '));
+    }
+    return lead;
+  } catch (e) {
+    console.log('REDE DE SEGURANCA falhou:', e.message);
+    return null;
+  }
+}
 async function tratarBlocoLead(parsed, ctx) {
   // Ponto unico de saneamento do telefone. Todos os canais passam por aqui, o
   // WhatsApp, o site, o Instagram, o Facebook e o /reprocessar, entao a regra
@@ -3172,6 +3237,11 @@ async function atenderWhatsappEmLote({ numero, msgId, chaveFila, primeira }) {
       } catch(e) {
         console.log('Erro ao parsear lead:', e.message);
       }
+    } else {
+      leadDetectado = await redeDeSegurancaPromessa(raw, {
+        idCanal: chaveNumero(numero), telefone: numero,
+        origem: 'bot-site', canal: 'whatsapp'
+      }, historico);
     }
     const resposta = raw.replace(regex, '').trim();
     historico.push({ role: 'assistant', content: raw });
@@ -3298,6 +3368,12 @@ async function atenderCanalMetaEmLote(cfg) {
     } catch(e) {
       console.log(`Erro ao parsear lead do ${canal}:`, e.message);
     }
+  } else {
+    leadDetectado = await redeDeSegurancaPromessa(raw, {
+      idCanal: chave, telefone: '',
+      nomeFallback: perfilInicial && (perfilInicial.nome || perfilInicial.usuario) || '',
+      origem, canal
+    }, historico);
   }
   const resposta = raw.replace(regex, '').trim();
   historico.push({ role: 'assistant', content: raw });
@@ -5267,6 +5343,70 @@ app.get('/reclassificar-recuperados', async (req, res) => {
   }
 });
 // ══════════════════════════════════════════════════════════════
+// ══════════════════════════════
+// ── ROTA: /resgate — A LISTA PARA O COMERCIAL LIGAR
+// ══════════════════════════════
+// 27/11/2026. O /promessas-pendentes responde em JSON e serve para auditoria,
+// mas quem vai ligar precisa de uma lista que abra no Excel. Esta rota devolve
+// CSV com quem ouviu promessa de retorno, ha quantos dias espera e por onde
+// falar com a pessoa. Somente leitura: nao altera planilha e nao dispara nada.
+//
+// Uso: /resgate?chave=SUA_CHAVE           CSV de todas as promessas em aberto
+//      /resgate?chave=SUA_CHAVE&dias=30   so quem espera ha mais de 30 dias
+//      /resgate?chave=SUA_CHAVE&formato=json
+app.get('/resgate', async (req, res) => {
+  if (req.query.chave !== process.env.CHAVE_ADMIN) return res.status(403).send('nao autorizado');
+  const minDias = parseInt(req.query.dias || '0', 10) || 0;
+  const RE_ELETRONICO = new RegExp('[\\w.+-]+' + '@' + '[\\w-]+\\.[\\w.]+');
+  const RE_FONE = /\b(?:\+?55)?\s*\(?\d{2}\)?\s*9?\d{4}[-\s]?\d{4}\b/;
+  try {
+    const chaves = await redis('KEYS', 'conversa:*');
+    const linhas = [];
+    for (const k of (chaves || [])) {
+      const chave = String(k).replace(/^conversa:/, '');
+      let historico = [];
+      try { historico = await getConversaChave(chave) || []; } catch (e) { continue; }
+      if (!Array.isArray(historico) || !historico.length) continue;
+      // So o que o AGENTE escreveu conta como promessa.
+      const doAgente = historico.filter(m => m && m.role === 'assistant').map(m => String(m.content || ''));
+      const trecho = doAgente.find(t => PADROES_PROMESSA.some(p => p.test(t)));
+      if (!trecho) continue;
+      const doLead = historico.filter(m => m && m.role === 'user').map(m => String(m.content || '')).join('\n');
+      const eletronico = (doLead.match(RE_ELETRONICO) || [''])[0];
+      const fone = (doLead.match(RE_FONE) || [''])[0];
+      let espera = null;
+      try { espera = await esperaDoContato(chave); } catch (e) { espera = null; }
+      const dias = espera && typeof espera.dias === 'number' ? espera.dias : '';
+      if (minDias && !(typeof dias === 'number' && dias >= minDias)) continue;
+      let qualificacao = '';
+      try {
+        const row = await buscarLinhaPorIdCanal(chave);
+        if (row) qualificacao = (await qualificacaoAtual(row)) || '';
+      } catch (e) { qualificacao = ''; }
+      linhas.push({
+        canal: canalDaChave(chave) || '',
+        chave,
+        telefone: fone || (/^\d{10,15}$/.test(chave.replace(/\D/g, '')) ? chave.replace(/\D/g, '') : ''),
+        eletronico: eletronico || '',
+        diasEsperando: dias,
+        qualificacao,
+        promessa: trecho.replace(/\s+/g, ' ').substring(0, 160)
+      });
+    }
+    linhas.sort((a, b) => (Number(b.diasEsperando) || 0) - (Number(a.diasEsperando) || 0));
+    if ((req.query.formato || 'csv') === 'json') return res.json({ total: linhas.length, linhas });
+    const esc = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+    const csv = ['Canal,Chave da conversa,Telefone,Contato eletronico,Dias esperando,Qualificacao na planilha,Promessa feita']
+      .concat(linhas.map(l => [l.canal, l.chave, l.telefone, l.eletronico,
+        l.diasEsperando, l.qualificacao, l.promessa].map(esc).join(',')))
+      .join('\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="resgate-promessas.csv"');
+    res.send('\uFEFF' + csv);
+  } catch (e) {
+    res.status(500).json({ erro: e.message });
+  }
+});
 // ── ROTA: PROMESSAS DE CONTATO EM ABERTO
 // ══════════════════════════════════════════════════════════════
 // O rebaixamento automatico conserta o numero na planilha DEPOIS que a
@@ -6571,7 +6711,8 @@ const EMAIL_MATERIA_PRIMA = process.env.EMAIL_MATERIA_PRIMA || 'dario.borsato@gi
 // POTENCIAL_FUTURO. A promessa foi feita a pessoa e nao da para desfazer. Com
 // a regra nova, ninguem fica sabendo dessa promessa. Se voce quiser que esse
 // caso especifico volte a avisar, troque false por true na linha abaixo.
-const EMAIL_PROMESSA_PENDENTE = false;
+// Mantida so como registro historico. Desde 27/11/2026 a promessa sempre avisa.
+const EMAIL_PROMESSA_PENDENTE = true;
 function deveEnviarEmail(lead) {
   if (isNaoLead(lead)) return false;
   if (ehRetornoPendente(lead)) return true;
@@ -6584,7 +6725,11 @@ function deveEnviarEmail(lead) {
     return String(lead.duvida_resolvida || '').trim().toLowerCase() !== 'sim';
   }
   if (classe === 'BOM') return true;
-  if (EMAIL_PROMESSA_PENDENTE && lead.promessaDeEspecialistaPendente) return true;
+  // 27/11/2026: a promessa volta a avisar. A flag ficou desligada e produziu
+  // 145 pessoas esperando um telefonema que ninguem sabia que devia dar.
+  // Promessa feita ao lead e divida da Ginger, e divida precisa aparecer na
+  // caixa de alguem.
+  if (lead.promessaDeEspecialistaPendente) return true;
   return false;
 }
 function destinoDoEmail(lead, placar, espera) {

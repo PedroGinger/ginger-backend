@@ -2565,6 +2565,25 @@ app.post('/chat', async (req, res) => {
         registrarConversa(idConversa, 'enviada', limpo, 'bot-site');
       }
     } catch(e) { /* historico nao pode derrubar o chat */ }
+    // 27/11/2026: o chat do site NUNCA processava o bloco de lead. Quem
+    // conversava aqui e entregava os dados na conversa nao entrava na planilha
+    // e nao gerava aviso nenhum. Era por isso que existia a rota
+    // /recuperar-site, para catar esses leads a mao depois. Agora o site
+    // segue o mesmo caminho dos outros canais, inclusive a rede de seguranca.
+    // Roda depois do res.json, entao nao segura a resposta do visitante.
+    try {
+      const bruto = data.content?.[0]?.text || '';
+      const m = bruto.match(/%%%LEAD_DATA%%%([\s\S]*?)%%%END_LEAD_DATA%%%/);
+      const ctx = { idCanal: idConversa, telefone: '', origem: 'bot-site', canal: 'site' };
+      let lead = null;
+      if (m) {
+        try { lead = await tratarBlocoLead(JSON.parse(m[1].trim()), ctx); }
+        catch (e) { console.log('Erro ao parsear lead do site:', e.message); }
+      } else {
+        lead = await redeDeSegurancaPromessa(bruto, ctx, messages);
+      }
+      if (lead) await enviarEmailLead(lead, idConversa);
+    } catch (e) { console.error('Lead do site falhou:', e.message); }
   } catch (error) {
     console.error('Erro /chat:', error.message);
     res.status(500).json({ error: 'Erro interno do servidor' });

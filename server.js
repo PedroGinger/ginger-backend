@@ -2959,10 +2959,16 @@ async function redeDeSegurancaPromessa(respostaDoAgente, ctx, historico) {
       email: eletronico || '', telefone: fone || '',
       funcionarios: '', segmento: '', fornecedor_atual: '',
       volume_mensal: '', volume_insistido: '', projeto: '',
-      classificacao: '',
+      // tratarBlocoLead sai sem gravar quando a classificacao vem vazia, e e
+      // exatamente por isso que esta rede precisa carimbar uma. Preservamos a
+      // que ja existe na planilha, para nao rebaixar quem ja era BOM. Quando
+      // nao existe nenhuma, entra POTENCIAL_FUTURO: a regua NAO foi aplicada,
+      // o placar sai 0/4 e o assunto do e-mail diz ESPERANDO CONTATO.
+      classificacao: 'POTENCIAL_FUTURO',
       motivo_classificacao:
         'REDE DE SEGURANCA: o agente prometeu a especialista e nao gerou o bloco de dados. ' +
-        'Registro automatico para a promessa nao virar silencio. Confirmar os dados na ligacao.',
+        'A regua de qualificacao NAO foi aplicada aqui, os quatro criterios estao em branco de proposito. ' +
+        'Registro automatico para a promessa nao virar silencio. Confirmar tudo na ligacao.',
       criterio_cnpj: '', criterio_projeto: '', criterio_volume: '', criterio_segmento: '',
       duvida_tecnica_tema: '', duvida_resolvida: '', linha: 'fragrancia'
     };
@@ -2971,6 +2977,14 @@ async function redeDeSegurancaPromessa(respostaDoAgente, ctx, historico) {
       console.log('REDE DE SEGURANCA: promessa detectada e nenhum contato localizado:', ctx.idCanal);
       return null;
     }
+    // Se a pessoa ja tem linha com qualificacao, ela manda. Rebaixar quem ja
+    // foi apurado como BOM por causa de um registro automatico seria pior que
+    // o problema que esta rede resolve.
+    try {
+      const linhaExistente = await buscarLinhaPorIdCanal(ctx.idCanal);
+      const atual = linhaExistente ? await qualificacaoAtual(linhaExistente) : null;
+      if (atual && atual.classificacao) parsed.classificacao = atual.classificacao;
+    } catch (e) {}
     const lead = await tratarBlocoLead(parsed, ctx);
     if (lead) {
       lead.promessaDeEspecialistaPendente = true;

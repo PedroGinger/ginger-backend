@@ -5355,7 +5355,7 @@ app.get('/reclassificar-recuperados', async (req, res) => {
 //      /resgate?chave=SUA_CHAVE&dias=30   so quem espera ha mais de 30 dias
 //      /resgate?chave=SUA_CHAVE&formato=json
 app.get('/resgate', async (req, res) => {
-  if (req.query.chave !== process.env.CHAVE_ADMIN) return res.status(403).send('nao autorizado');
+  if (!exigeChave(req, res)) return;
   const minDias = parseInt(req.query.dias || '0', 10) || 0;
   const RE_ELETRONICO = new RegExp('[\\w.+-]+' + '@' + '[\\w-]+\\.[\\w.]+');
   const RE_FONE = /\b(?:\+?55)?\s*\(?\d{2}\)?\s*9?\d{4}[-\s]?\d{4}\b/;

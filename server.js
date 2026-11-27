@@ -5345,65 +5345,85 @@ app.get('/reclassificar-recuperados', async (req, res) => {
 // ══════════════════════════════════════════════════════════════
 // ══════════════════════════════
 // ── ROTA: /resgate — A LISTA PARA O COMERCIAL LIGAR
-// ══════════════════════════════
-// 27/11/2026. O /promessas-pendentes responde em JSON e serve para auditoria,
-// mas quem vai ligar precisa de uma lista que abra no Excel. Esta rota devolve
-// CSV com quem ouviu promessa de retorno, ha quantos dias espera e por onde
-// falar com a pessoa. Somente leitura: nao altera planilha e nao dispara nada.
+// 27/11/2026. Mesma fonte do /promessas-pendentes, que e a aba Conversas da
+// planilha, porque no Redis a conversa expira em 24h e sobra quase nada.
+// A diferenca e a saida: CSV que abre no Excel, ordenado por quem espera ha
+// mais tempo, porque e essa pessoa que merece o primeiro telefonema.
+// Somente leitura: nao altera planilha e nao dispara e-mail.
 //
-// Uso: /resgate?chave=SUA_CHAVE           CSV de todas as promessas em aberto
-//      /resgate?chave=SUA_CHAVE&dias=30   so quem espera ha mais de 30 dias
-//      /resgate?chave=SUA_CHAVE&formato=json
+// Uso: /resgate?chave=SUA_CHAVE          CSV de quem ouviu promessa e nao e BOM
+//      /resgate?chave=SUA_CHAVE&dias=30  so quem espera ha mais de 30 dias
+//      /resgate?chave=SUA_CHAVE&todos=1  inclui tambem quem ja esta como BOM
 app.get('/resgate', async (req, res) => {
   if (!exigeChave(req, res)) return;
-  const minDias = parseInt(req.query.dias || '0', 10) || 0;
-  const RE_ELETRONICO = new RegExp('[\\w.+-]+' + '@' + '[\\w-]+\\.[\\w.]+');
-  const RE_FONE = /\b(?:\+?55)?\s*\(?\d{2}\)?\s*9?\d{4}[-\s]?\d{4}\b/;
   try {
-    const chaves = await redis('KEYS', 'conversa:*');
-    const linhas = [];
-    for (const k of (chaves || [])) {
-      const chave = String(k).replace(/^conversa:/, '');
-      let historico = [];
-      try { historico = await getConversaChave(chave) || []; } catch (e) { continue; }
-      if (!Array.isArray(historico) || !historico.length) continue;
-      // So o que o AGENTE escreveu conta como promessa.
-      const doAgente = historico.filter(m => m && m.role === 'assistant').map(m => String(m.content || ''));
-      const trecho = doAgente.find(t => PADROES_PROMESSA.some(p => p.test(t)));
-      if (!trecho) continue;
-      const doLead = historico.filter(m => m && m.role === 'user').map(m => String(m.content || '')).join('\n');
-      const eletronico = (doLead.match(RE_ELETRONICO) || [''])[0];
-      const fone = (doLead.match(RE_FONE) || [''])[0];
-      let espera = null;
-      try { espera = await esperaDoContato(chave); } catch (e) { espera = null; }
-      const dias = espera && typeof espera.dias === 'number' ? espera.dias : '';
-      if (minDias && !(typeof dias === 'number' && dias >= minDias)) continue;
-      let qualificacao = '';
-      try {
-        const row = await buscarLinhaPorIdCanal(chave);
-        if (row) qualificacao = (await qualificacaoAtual(row)) || '';
-      } catch (e) { qualificacao = ''; }
-      linhas.push({
-        canal: canalDaChave(chave) || '',
-        chave,
-        telefone: fone || (/^\d{10,15}$/.test(chave.replace(/\D/g, '')) ? chave.replace(/\D/g, '') : ''),
-        eletronico: eletronico || '',
-        diasEsperando: dias,
-        qualificacao,
-        promessa: trecho.replace(/\s+/g, ' ').substring(0, 160)
-      });
+    const sheets = await getSheetsClient();
+    if (!sheets) return res.status(500).send('sheets indisponivel');
+    const [rl, rc] = await Promise.all([
+      sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${SHEET_NAME}!A:O` }),
+      sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${SHEET_CONVERSAS}!A:E` })
+    ]);
+    const estado = {};
+    for (const row of (rl.data.values || []).slice(1)) {
+      const info = {
+        nome: row[1] || '', empresa: row[4] || '',
+        contato: row[2] || '', telefone: row[3] || '',
+        qualificacao: (row[10] || '').trim()
+      };
+      const kCanal = chaveConversa(row[COL_ID_CANAL] || '');
+      const kTel = chaveNumero(row[3] || '');
+      if (kCanal) estado[kCanal] = info;
+      if (kTel && !estado[kTel]) estado[kTel] = info;
     }
-    linhas.sort((a, b) => (Number(b.diasEsperando) || 0) - (Number(a.diasEsperando) || 0));
-    if ((req.query.formato || 'csv') === 'json') return res.json({ total: linhas.length, linhas });
+    const porChave = {};
+    for (const l of (rc.data.values || []).slice(1)) {
+      const bruto = l[1] || '';
+      if (!bruto || bruto === 'teste-escrita') continue;
+      if ((l[2] || '').toLowerCase() !== 'enviada') continue;
+      const texto = String(l[3] || '');
+      if (!PADROES_PROMESSA.some(p => p.test(texto))) continue;
+      const chave = chaveConversa(bruto);
+      if (!chave) continue;
+      if (!porChave[chave]) porChave[chave] = { chave, primeira: l[0] || '', ultima: l[0] || '', trecho: '' };
+      const g = porChave[chave];
+      const t = parseDataBrasil(l[0]);
+      // A primeira promessa e a que conta o relogio. A ultima e a que a pessoa lembra.
+      if (!g.primeira || t < parseDataBrasil(g.primeira)) g.primeira = l[0];
+      if (!g.ultima || t >= parseDataBrasil(g.ultima)) { g.ultima = l[0]; g.trecho = texto.substring(0, 200); }
+    }
+    const hoje = Date.now();
+    const minDias = parseInt(req.query.dias, 10) || 0;
+    const todos = req.query.todos === '1';
+    let linhas = Object.values(porChave).map(p => {
+      const e = estado[p.chave] || {};
+      const ms = parseDataBrasil(p.primeira);
+      const dias = ms ? Math.floor((hoje - ms) / 86400000) : '';
+      return {
+        dias,
+        nome: e.nome || '',
+        empresa: e.empresa || '',
+        telefone: e.telefone || (p.chave.startsWith('55') ? p.chave : ''),
+        contato: e.contato || '',
+        canal: canalDaChave(p.chave) || '',
+        chave: p.chave,
+        qualificacao: e.qualificacao || '(em branco)',
+        prometidoEm: p.primeira,
+        oQueFoiDito: p.trecho.replace(/\s+/g, ' ')
+      };
+    });
+    if (!todos) linhas = linhas.filter(l => l.qualificacao !== 'BOM');
+    if (minDias) linhas = linhas.filter(l => typeof l.dias === 'number' && l.dias >= minDias);
+    linhas.sort((a, b) => (Number(b.dias) || 0) - (Number(a.dias) || 0));
+    if (req.query.formato === 'json') return res.json({ total: linhas.length, linhas });
     const esc = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
-    const csv = ['Canal,Chave da conversa,Telefone,Contato eletronico,Dias esperando,Qualificacao na planilha,Promessa feita']
-      .concat(linhas.map(l => [l.canal, l.chave, l.telefone, l.eletronico,
-        l.diasEsperando, l.qualificacao, l.promessa].map(esc).join(',')))
-      .join('\n');
+    const cab = 'Dias esperando,Nome,Empresa,Telefone,Contato,Canal,Chave da conversa,Qualificacao,Prometido em,O que foi dito';
+    const csv = [cab].concat(linhas.map(l => [l.dias, l.nome, l.empresa, l.telefone,
+      l.contato, l.canal, l.chave, l.qualificacao, l.prometidoEm, l.oQueFoiDito].map(esc).join(','))).join('\n');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="resgate-promessas.csv"');
     res.send('\uFEFF' + csv);
   } catch (e) {
+    console.error('Erro no resgate:', e.message);
     res.status(500).json({ erro: e.message });
   }
 });

@@ -6816,9 +6816,14 @@ function destinoDoEmail(lead, placar, espera) {
     return { para: comercial.length ? comercial : triagem, rotulo: 'comercial (dúvida técnica)',
       assunto: `[DÚVIDA TÉCNICA] ${empresa}${tema} — Agente Ginger` };
   }
+  // 03/12/2026: o assunto trazia a classificacao e o placar, e o comercial lia
+  // "POTENCIAL_FUTURO (2/4)" e concluia que estava recebendo lead ruim. Nao e
+  // sobre a classificacao: e uma promessa que a Ginger fez e precisa cumprir.
+  // O assunto agora diz isso e so isso. O corpo do e-mail ja explica o resto.
   if (lead.promessaDeEspecialistaPendente) {
+    const quemPromessa = [lead.nome, lead.empresa].filter(Boolean).join(' / ') || 'contato sem nome';
     return { para: comercial.length ? comercial : triagem, rotulo: 'comercial (promessa em aberto)',
-      assunto: `[ESPERANDO CONTATO] Lead ${corpo}` };
+      assunto: `⚠️ PROMESSA EM ABERTO: ${quemPromessa}` };
   }
   // Materia-prima vai para o dono da linha, nao para o comercial de fragrancia.
   if (classe === 'BOM' && ehMateriaPrima(lead)) {
